@@ -1,0 +1,33 @@
+<?php
+/**
+ * 数据库迁移脚本 - 更新所有用户的API密钥为用户名的MD5
+ * 运行一次即可
+ */
+
+require_once __DIR__ . '/db.php';
+
+echo "开始迁移用户密钥...\n";
+
+try {
+    // 获取所有用户
+    $stmt = $pdo->query("SELECT id, username, api_key FROM users");
+    $users = $stmt->fetchAll();
+    
+    $updated = 0;
+    foreach ($users as $user) {
+        $new_key = md5($user['username']);
+        if ($user['api_key'] !== $new_key) {
+            $update = $pdo->prepare("UPDATE users SET api_key = ? WHERE id = ?");
+            $update->execute([$new_key, $user['id']]);
+            echo "更新用户 {$user['username']}: {$user['api_key']} -> {$new_key}\n";
+            $updated++;
+        } else {
+            echo "用户 {$user['username']}: 密钥已是最新\n";
+        }
+    }
+    
+    echo "\n迁移完成！共更新 {$updated} 个用户密钥。\n";
+    
+} catch (Exception $e) {
+    echo "迁移失败: " . $e->getMessage() . "\n";
+}

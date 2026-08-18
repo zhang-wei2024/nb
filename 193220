@@ -1,0 +1,274 @@
+<?php
+session_start();
+require_once 'db.php';
+require_once 'Mailer.php';
+
+$error = '';
+$success = '';
+
+// 获取邮箱验证码
+if (isset($_POST['get_code'])) {
+    $email = trim($_POST['email']);
+    
+    if (empty($email)) {
+        $error = '请先填写邮箱地址';
+    } elseif (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
+        $error = '请输入有效的邮箱地址';
+    } else {
+        if (isset($_SESSION['code_time']) && time() - $_SESSION['code_time'] < 60) {
+            $remaining = 60 - (time() - $_SESSION['code_time']);
+            $error = "请等待 {$remaining} 秒后再获取验证码";
+        } else {
+            // 检查邮箱是否已被注册
+            $stmt = $pdo->prepare("SELECT id FROM users WHERE email = ?");
+            $stmt->execute([$email]);
+            if ($stmt->fetch()) {
+                $error = '该邮箱已被注册';
+            } else {
+                $code = Mailer::generateCode();
+                $pdo->prepare("DELETE FROM verify_codes WHERE email = ? AND type = 'register'")->execute([$email]);
+                $stmt = $pdo->prepare("INSERT INTO verify_codes (email, code, type, expires_at) VALUES (?, ?, 'register', DATE_ADD(NOW(), INTERVAL 10 MINUTE))");
+                $stmt->execute([$email, $code]);
+                
+                $mailer = new Mailer();
+                if ($mailer->sendRegisterCode($email, $code)) {
+                    $_SESSION['code_time'] = time();
+                    $success = '验证码已发送，请查收邮件（10分钟内有效）';
+                } else {
+                    $error = '邮件发送失败，请稍后重试';
+                }
+            }
+        }
+    }
+}
+
+// 提交注册
+if (isset($_POST['register'])) {
+    $username = trim($_POST['username']);
+    $password = $_POST['password'];
+    $password2 = $_POST['password2'];
+    $email = trim($_POST['email']);
+    $code = trim($_POST['code']);
+    
+    if (empty($username)) {
+        $error = '请输入用户名';
+    } elseif (!preg_match('/^[a-zA-Z0-9_-]{3,20}$/', $username)) {
+        $error = '用户名只能包含字母数字下划线和横线，长度3-20';
+    } elseif (empty($email)) {
+        $error = '请输入邮箱地址';
+    } elseif (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
+        $error = '请输入有效的邮箱地址';
+    } elseif (empty($password)) {
+        $error = '请输入密码';
+    } elseif (strlen($password) < 6) {
+        $error = '密码长度至少6位';
+    } elseif ($password !== $password2) {
+        $error = '两次密码不一致';
+    } elseif (empty($code)) {
+        $error = '请输入验证码';
+    } else {
+        // 验证验证码
+        $stmt = $pdo->prepare("SELECT * FROM verify_codes WHERE email = ? AND code = ? AND type = 'register' AND used = 0 AND expires_at > NOW() ORDER BY id DESC LIMIT 1");
+        $stmt->execute([$email, $code]);
+        $verify = $stmt->fetch();
+        
+        if (!$verify) {
+            $error = '验证码错误或已过期';
+        } else {
+            // 检查用户名是否已存在
+            $stmt = $pdo->prepare("SELECT id FROM users WHERE username = ?");
+            $stmt->execute([$username]);
+            if ($stmt->fetch()) {
+                $error = '此用户名已被占用，请换一个';
+            } else {
+                // 检查邮箱是否已被注册（二次确认）
+                $stmt = $pdo->prepare("SELECT id FROM users WHERE email = ?");
+                $stmt->execute([$email]);
+                if ($stmt->fetch()) {
+                    $error = '该邮箱已被注册';
+                } else {
+                    // 生成专属密钥 - 基于用户名MD5，固定不变
+                    $device_key = 'dev_' . md5($username);
+                    
+                    // 创建用户（同时生成api_key）
+                    $api_key = md5($username);
+                    $hashed_password = password_hash($password, PASSWORD_DEFAULT);
+                    $stmt = $pdo->prepare("INSERT INTO users (username, password, email, device_key, api_key) VALUES (?, ?, ?, ?, ?)");
+                    $stmt->execute([$username, $hashed_password, $email, $device_key, $api_key]);
+                    
+                    // 标记验证码已使用
+                    $pdo->prepare("UPDATE verify_codes SET used = 1 WHERE id = ?")->execute([$verify['id']]);
+                    
+                    // 自动登录
+                    $_SESSION['user_id'] = $pdo->lastInsertId();
+                    $_SESSION['username'] = $username;
+                    $_SESSION['device_key'] = $device_key;
+                    
+                    header('Location: console.php');
+                    exit;
+                }
+            }
+        }
+    }
+}
+?>
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>安逸远控 - 注册</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            min-height: 100vh;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 20px;
+        }
+        .form-box {
+            max-width: 420px;
+            width: 100%;
+            background: #fff;
+            border-radius: 16px;
+            padding: 35px 30px;
+            box-shadow: 0 20px 60px rgba(0,0,0,0.2);
+        }
+        .form-box .icon { text-align: center; font-size: 2.5em; margin-bottom: 6px; }
+        .form-box h2 { text-align: center; color: #2d3436; margin-bottom: 4px; font-size: 1.3em; }
+        .form-box .desc { text-align: center; color: #888; font-size: 0.82em; margin-bottom: 22px; }
+        .form-group { margin-bottom: 14px; }
+        .form-group label { display: block; font-weight: 600; color: #555; margin-bottom: 5px; font-size: 0.82em; }
+        .form-group input {
+            width: 100%;
+            padding: 11px 14px;
+            border: 2px solid #e0e0e0;
+            border-radius: 10px;
+            font-size: 0.93em;
+            outline: none;
+            transition: border-color 0.2s;
+        }
+        .form-group input:focus { border-color: #6c5ce7; }
+        .code-row { display: flex; gap: 10px; }
+        .code-row input { flex: 1; }
+        .code-btn {
+            white-space: nowrap;
+            padding: 11px 14px;
+            background: #6c5ce7;
+            color: #fff;
+            border: none;
+            border-radius: 10px;
+            cursor: pointer;
+            font-size: 0.82em;
+            font-weight: 600;
+            transition: opacity 0.2s;
+        }
+        .code-btn:hover { opacity: 0.85; }
+        .code-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+        .alert { padding: 12px; border-radius: 8px; margin-bottom: 14px; font-size: 0.82em; text-align: center; }
+        .alert-error { background: #ffeaea; color: #c0392b; }
+        .alert-success { background: #d4fceb; color: #007a5e; }
+        .submit-btn {
+            width: 100%;
+            padding: 13px;
+            background: #6c5ce7;
+            color: #fff;
+            border: none;
+            border-radius: 10px;
+            font-size: 1em;
+            font-weight: 600;
+            cursor: pointer;
+            margin-top: 6px;
+            transition: opacity 0.2s;
+        }
+        .submit-btn:hover { opacity: 0.9; }
+        .link-text { text-align: center; margin-top: 16px; font-size: 0.82em; color: #888; }
+        .link-text a { color: #6c5ce7; text-decoration: none; font-weight: 600; }
+        .link-text a:hover { text-decoration: underline; }
+    </style>
+</head>
+<body>
+    <div class="form-box">
+        <div class="icon">📝</div>
+        <h2>创建账号</h2>
+        <p class="desc">注册即生成专属设备密钥</p>
+        
+        <?php if ($error): ?>
+            <div class="alert alert-error"><?php echo htmlspecialchars($error); ?></div>
+        <?php endif; ?>
+        <?php if ($success): ?>
+            <div class="alert alert-success"><?php echo htmlspecialchars($success); ?></div>
+        <?php endif; ?>
+        
+        <form method="POST" id="regForm" novalidate>
+            <div class="form-group">
+                <label>用户名</label>
+                <input type="text" name="username" placeholder="3-20位字母数字" value="<?php echo htmlspecialchars($_POST['username'] ?? ''); ?>">
+            </div>
+            
+            <div class="form-group">
+                <label>邮箱</label>
+                <div class="code-row">
+                    <input type="email" name="email" id="emailInput" placeholder="用于验证和找回密码" value="<?php echo htmlspecialchars($_POST['email'] ?? ''); ?>">
+                    <button type="button" class="code-btn" id="codeBtn" onclick="getCode()">获取验证码</button>
+                </div>
+            </div>
+            
+            <div class="form-group">
+                <label>邮箱验证码</label>
+                <input type="text" name="code" id="codeInput" placeholder="输入6位验证码" maxlength="6">
+            </div>
+            
+            <div class="form-group">
+                <label>密码</label>
+                <input type="password" name="password" placeholder="至少6位密码">
+            </div>
+            
+            <div class="form-group">
+                <label>确认密码</label>
+                <input type="password" name="password2" placeholder="再次输入密码">
+            </div>
+            
+            <button type="submit" name="register" class="submit-btn">✅ 立即注册</button>
+        </form>
+        
+        <p class="link-text">已有账号？<a href="login.php">立即登录</a></p>
+    </div>
+    
+    <script>
+    var cooldown = <?php echo isset($_SESSION['code_time']) ? max(0, 60 - (time() - $_SESSION['code_time'])) : 0; ?>;
+    var codeBtn = document.getElementById('codeBtn');
+    
+    function updateCooldown() {
+        if (cooldown > 0) {
+            codeBtn.disabled = true;
+            codeBtn.textContent = cooldown + '秒后重试';
+            cooldown--;
+            setTimeout(updateCooldown, 1000);
+        } else {
+            codeBtn.disabled = false;
+            codeBtn.textContent = '获取验证码';
+        }
+    }
+    if (cooldown > 0) updateCooldown();
+    
+    function getCode() {
+        var email = document.getElementById('emailInput').value.trim();
+        if (email === '') {
+            alert('请先填写邮箱地址');
+            return;
+        }
+        var form = document.getElementById('regForm');
+        var input = document.createElement('input');
+        input.type = 'hidden';
+        input.name = 'get_code';
+        input.value = '1';
+        form.appendChild(input);
+        form.submit();
+    }
+    </script>
+</body>
+</html>
